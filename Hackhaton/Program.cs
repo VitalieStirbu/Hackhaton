@@ -1,27 +1,18 @@
-﻿// DatabaseChatApi.cs
-// Single-file .NET 8 Minimal API — AI chat over PostgreSQL using Ollama (free, local)
+// DatabaseChatApi.cs
+// Single-file .NET 9 Minimal API — AI chat over PostgreSQL using Claude Sonnet 4.6
 //
 // Required NuGet packages:
-//   dotnet add package Microsoft.SemanticKernel --version 1.21.0
-//   dotnet add package Microsoft.SemanticKernel.Connectors.Ollama --version 1.21.0-alpha
 //   dotnet add package Npgsql --version 8.0.3
-//
-// Prerequisites:
-//   1. Install Ollama: https://ollama.com
-//   2. Pull a model: ollama pull llama3.2   (or mistral, phi4-mini)
-//   3. Ollama runs automatically at http://localhost:11434
 //
 // Configuration (appsettings.json or environment variables):
 //   ConnectionStrings__Postgres = "Host=localhost;Port=5432;Database=yourdb;Username=youruser;Password=yourpass"
-//   Ollama__ModelId             = "llama3.2"          (default)
-//   Ollama__Endpoint            = "http://localhost:11434"  (default)
+//   Anthropic__ApiKey           = "sk-ant-..."
+//   Anthropic__Model            = "claude-sonnet-4-6"  (default)
 
-using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
 using Npgsql;
 
 // ---------------------------------------------------------------------------
@@ -32,17 +23,19 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Missing ConnectionStrings__Postgres");
 
-var ollamaModel = builder.Configuration["Ollama:ModelId"] ?? "mistral";
-var ollamaEndpoint = builder.Configuration["Ollama:Endpoint"] ?? "http://localhost:11434";
+var anthropicApiKey = builder.Configuration["Anthropic:ApiKey"]
+    ?? throw new InvalidOperationException("Missing Anthropic:ApiKey. Set it in appsettings.json or via environment variable Anthropic__ApiKey.");
 
-// Register Semantic Kernel with the Ollama connector and our DB plugin
-#pragma warning disable SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
-builder.Services
-    .AddKernel()
-    .AddOllamaChatCompletion(ollamaModel, new Uri(ollamaEndpoint))
-    .Plugins.AddFromObject(new DatabasePlugin(connectionString), "database");
-#pragma warning restore SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
+var anthropicModel = builder.Configuration["Anthropic:Model"] ?? "claude-sonnet-4-6";
 
+builder.Services.AddHttpClient("Anthropic", client =>
+{
+    client.BaseAddress = new Uri("https://api.anthropic.com/");
+    client.DefaultRequestHeaders.Add("x-api-key", anthropicApiKey);
+    client.DefaultRequestHeaders.Add("anthropic-version", "2023-06-01");
+});
+
+builder.Services.AddSingleton(new AnthropicSettings(anthropicModel));
 builder.Services.AddScoped<DatabaseChatService>();
 builder.Services.AddEndpointsApiExplorer();
 
@@ -52,24 +45,31 @@ var app = builder.Build();
 // Endpoints
 // ---------------------------------------------------------------------------
 
-// Health check — verifies Ollama is reachable
-app.MapGet("/api/chat/health", async (Kernel kernel) =>
+app.MapGet("/api/chat/health", async (IHttpClientFactory httpFactory, AnthropicSettings settings) =>
 {
     try
     {
-        var chat = kernel.GetRequiredService<IChatCompletionService>();
-        var history = new ChatHistory();
-        history.AddUserMessage("Reply with only the word: OK");
-        var result = await chat.GetChatMessageContentAsync(history);
-        return Results.Ok(new { status = "healthy", model = ollamaModel, response = result.Content });
+        var client = httpFactory.CreateClient("Anthropic");
+        var body = new AnthropicRequest
+        {
+            Model = settings.Model,
+            MaxTokens = 64,
+            Messages = [new AnthropicMessage("user", "Reply with only the word: OK")]
+        };
+
+        var httpResponse = await client.PostAsJsonAsync("v1/messages", body, AnthropicJson.Options);
+        httpResponse.EnsureSuccessStatusCode();
+
+        var result = await httpResponse.Content.ReadFromJsonAsync<AnthropicResponse>(AnthropicJson.Options);
+        var text = result?.Content?.FirstOrDefault()?.Text ?? "(empty)";
+        return Results.Ok(new { status = "healthy", model = settings.Model, response = text });
     }
     catch (Exception ex)
     {
-        return Results.Problem($"Ollama not reachable: {ex.Message}");
+        return Results.Problem($"Claude API not reachable: {ex.Message}");
     }
 });
 
-// Main chat endpoint
 app.MapPost("/api/chat", async (
     [FromBody] AskRequest request,
     DatabaseChatService chatService) =>
@@ -87,9 +87,11 @@ app.Run();
 // Models
 // ---------------------------------------------------------------------------
 
+public record AnthropicSettings(string Model);
+
 public record AskRequest(
     string Question,
-    List<ChatMessage>? History = null   // optional — pass for multi-turn conversations
+    List<ChatMessage>? History = null
 );
 
 public record ChatMessage(
@@ -99,9 +101,71 @@ public record ChatMessage(
 
 public record ChatResponse(
     string Answer,
-    string? SqlGenerated,  // the SQL the model actually ran — useful for debugging
+    string? SqlGenerated,
     bool Success
 );
+
+// ---------------------------------------------------------------------------
+// Anthropic API DTOs
+// ---------------------------------------------------------------------------
+
+public class AnthropicRequest
+{
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = "";
+
+    [JsonPropertyName("max_tokens")]
+    public int MaxTokens { get; set; } = 4096;
+
+    [JsonPropertyName("system")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? System { get; set; }
+
+    [JsonPropertyName("messages")]
+    public List<AnthropicMessage> Messages { get; set; } = [];
+}
+
+public class AnthropicMessage
+{
+    [JsonPropertyName("role")]
+    public string Role { get; set; }
+
+    [JsonPropertyName("content")]
+    public string Content { get; set; }
+
+    public AnthropicMessage(string role, string content)
+    {
+        Role = role;
+        Content = content;
+    }
+}
+
+public class AnthropicResponse
+{
+    [JsonPropertyName("content")]
+    public List<AnthropicContentBlock>? Content { get; set; }
+
+    [JsonPropertyName("stop_reason")]
+    public string? StopReason { get; set; }
+}
+
+public class AnthropicContentBlock
+{
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = "";
+
+    [JsonPropertyName("text")]
+    public string? Text { get; set; }
+}
+
+public static class AnthropicJson
+{
+    public static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+}
 
 // ---------------------------------------------------------------------------
 // DatabaseChatService  — orchestrates the agentic loop
@@ -109,24 +173,12 @@ public record ChatResponse(
 
 public class DatabaseChatService
 {
-    private readonly Kernel _kernel;
+    private readonly IHttpClientFactory _httpFactory;
+    private readonly AnthropicSettings _settings;
     private readonly string _connectionString;
     private const int MaxIterations = 6;
 
-    public DatabaseChatService(Kernel kernel, IConfiguration config)
-    {
-        _kernel = kernel;
-        _connectionString = config.GetConnectionString("Postgres")!;
-    }
-
-    public async Task<ChatResponse> AskAsync(string userQuestion, List<ChatMessage>? history = null)
-    {
-        var chatService = _kernel.GetRequiredService<IChatCompletionService>();
-        var dbPlugin = new DatabasePlugin(_connectionString);
-        var chatHistory = new ChatHistory();
-
-        // System prompt — defines the agent's behaviour and tool protocol
-        chatHistory.AddSystemMessage(@"
+    private const string SystemPrompt = @"
 You are a helpful data assistant. Users ask questions in plain English and you answer
 them using real data from a PostgreSQL database.
 
@@ -152,68 +204,73 @@ Rules:
 - Never fabricate data.
 
 Start every new question by calling get_schema.
-");
+";
 
-        // Inject prior conversation turns for multi-turn support
+    public DatabaseChatService(IHttpClientFactory httpFactory, AnthropicSettings settings, IConfiguration config)
+    {
+        _httpFactory = httpFactory;
+        _settings = settings;
+        _connectionString = config.GetConnectionString("Postgres")!;
+    }
+
+    public async Task<ChatResponse> AskAsync(string userQuestion, List<ChatMessage>? history = null)
+    {
+        var dbPlugin = new DatabasePlugin(_connectionString);
+        var messages = new List<AnthropicMessage>();
+
         if (history is { Count: > 0 })
         {
             foreach (var msg in history)
             {
-                if (msg.Role == "user") chatHistory.AddUserMessage(msg.Content);
-                else if (msg.Role == "assistant") chatHistory.AddAssistantMessage(msg.Content);
+                if (msg.Role is "user" or "assistant")
+                    messages.Add(new AnthropicMessage(msg.Role, msg.Content));
             }
         }
 
-        chatHistory.AddUserMessage(userQuestion);
+        messages.Add(new AnthropicMessage("user", userQuestion));
 
         string? finalAnswer = null;
         string? sqlGenerated = null;
 
-        // Agentic loop — the model calls tools until it produces ANSWER:
         for (int i = 0; i < MaxIterations; i++)
         {
-            var result = await chatService.GetChatMessageContentAsync(chatHistory);
-            var response = result.Content?.Trim() ?? "";
+            var responseText = await CallClaudeAsync(messages);
 
-            // Always add the model's response to history so it has context
-            chatHistory.AddAssistantMessage(response);
+            messages.Add(new AnthropicMessage("assistant", responseText));
 
-            // --- Tool: get_schema ---
-            if (response.Contains("TOOL: get_schema", StringComparison.OrdinalIgnoreCase))
+            if (responseText.Contains("TOOL: get_schema", StringComparison.OrdinalIgnoreCase))
             {
                 var schema = await dbPlugin.GetSchemaAsync();
-                chatHistory.AddUserMessage($"[Schema result]\n{schema}");
+                messages.Add(new AnthropicMessage("user", $"[Schema result]\n{schema}"));
                 continue;
             }
 
-            // --- Tool: execute_query ---
-            if (response.Contains("TOOL: execute_query", StringComparison.OrdinalIgnoreCase))
+            if (responseText.Contains("TOOL: execute_query", StringComparison.OrdinalIgnoreCase))
             {
-                var sql = ExtractSql(response);
+                var sql = ExtractSql(responseText);
                 if (string.IsNullOrWhiteSpace(sql))
                 {
-                    chatHistory.AddUserMessage("[Error] Could not parse SQL from your response. Please retry with the exact format:\nTOOL: execute_query\nSQL: <your query>");
+                    messages.Add(new AnthropicMessage("user",
+                        "[Error] Could not parse SQL from your response. Please retry with the exact format:\nTOOL: execute_query\nSQL: <your query>"));
                     continue;
                 }
 
                 sqlGenerated = sql;
                 var queryResult = await dbPlugin.ExecuteQueryAsync(sql);
-                chatHistory.AddUserMessage($"[Query result]\n{queryResult}");
+                messages.Add(new AnthropicMessage("user", $"[Query result]\n{queryResult}"));
                 continue;
             }
 
-            // --- Final answer ---
-            if (response.Contains("ANSWER:", StringComparison.OrdinalIgnoreCase))
+            if (responseText.Contains("ANSWER:", StringComparison.OrdinalIgnoreCase))
             {
-                finalAnswer = response
+                finalAnswer = responseText
                     .Split("ANSWER:", StringSplitOptions.None).Last()
                     .Trim();
                 break;
             }
 
-            // Model responded with something unexpected — nudge it back on track
-            chatHistory.AddUserMessage(
-                "[System] Please continue. Either call a tool or provide ANSWER: with your response.");
+            messages.Add(new AnthropicMessage("user",
+                "[System] Please continue. Either call a tool or provide ANSWER: with your response."));
         }
 
         return new ChatResponse(
@@ -223,7 +280,31 @@ Start every new question by calling get_schema.
         );
     }
 
-    // Parses "SQL: SELECT ..." from the model's raw response
+    private async Task<string> CallClaudeAsync(List<AnthropicMessage> messages)
+    {
+        var client = _httpFactory.CreateClient("Anthropic");
+
+        var request = new AnthropicRequest
+        {
+            Model = _settings.Model,
+            MaxTokens = 4096,
+            System = SystemPrompt,
+            Messages = messages
+        };
+
+        var httpResponse = await client.PostAsJsonAsync("v1/messages", request, AnthropicJson.Options);
+
+        if (!httpResponse.IsSuccessStatusCode)
+        {
+            var errorBody = await httpResponse.Content.ReadAsStringAsync();
+            throw new InvalidOperationException(
+                $"Anthropic API returned {httpResponse.StatusCode}: {errorBody}");
+        }
+
+        var result = await httpResponse.Content.ReadFromJsonAsync<AnthropicResponse>(AnthropicJson.Options);
+        return result?.Content?.FirstOrDefault()?.Text?.Trim() ?? "";
+    }
+
     private static string? ExtractSql(string response)
     {
         var lines = response.Split('\n');
@@ -233,7 +314,6 @@ Start every new question by calling get_schema.
 
         if (sqlLineIndex < 0) return null;
 
-        // SQL may span multiple lines — collect until a blank line or end
         var sb = new StringBuilder();
         for (int i = sqlLineIndex; i < lines.Length; i++)
         {
@@ -257,7 +337,6 @@ public class DatabasePlugin
 {
     private readonly string _connectionString;
 
-    // Blocked keywords — belt-and-suspenders on top of the SELECT-only check
     private static readonly string[] DangerousKeywords =
         ["INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "EXEC", "EXECUTE", "GRANT", "REVOKE"];
 
@@ -266,8 +345,6 @@ public class DatabasePlugin
         _connectionString = connectionString;
     }
 
-    [KernelFunction("get_schema")]
-    [Description("Returns the full database schema: tables, columns, types, nullability, primary keys, and foreign key relationships. Always call this before writing any SQL.")]
     public async Task<string> GetSchemaAsync()
     {
         var sb = new StringBuilder();
@@ -275,7 +352,6 @@ public class DatabasePlugin
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
 
-        // 1. Get all user tables in public schema
         var tables = new List<string>();
         const string tablesQuery = """
             SELECT table_name
@@ -293,7 +369,6 @@ public class DatabasePlugin
         if (tables.Count == 0)
             return "No tables found in the public schema.";
 
-        // 2. For each table, get columns + PK + FK metadata
         foreach (var table in tables)
         {
             sb.AppendLine($"TABLE: {table}");
@@ -364,24 +439,18 @@ public class DatabasePlugin
         return sb.ToString();
     }
 
-    [KernelFunction("execute_query")]
-    [Description("Executes a PostgreSQL SELECT query and returns results as JSON. Only SELECT statements are permitted.")]
-    public async Task<string> ExecuteQueryAsync(
-        [Description("A valid PostgreSQL SELECT query. No writes or DDL allowed.")] string sqlQuery)
+    public async Task<string> ExecuteQueryAsync(string sqlQuery)
     {
         if (string.IsNullOrWhiteSpace(sqlQuery))
             return "Error: SQL query is empty.";
 
         var upper = sqlQuery.TrimStart().ToUpperInvariant();
 
-        // Must start with SELECT or a CTE (WITH)
         if (!upper.StartsWith("SELECT") && !upper.StartsWith("WITH"))
             return "Error: Only SELECT (or WITH ... SELECT) queries are allowed.";
 
-        // Block any dangerous keywords anywhere in the query
         foreach (var keyword in DangerousKeywords)
         {
-            // Simple word-boundary check to avoid false positives (e.g. "CREATED_AT")
             if (System.Text.RegularExpressions.Regex.IsMatch(upper, $@"\b{keyword}\b"))
                 return $"Error: Query contains forbidden keyword '{keyword}'.";
         }
@@ -393,7 +462,7 @@ public class DatabasePlugin
 
             await using var cmd = new NpgsqlCommand(sqlQuery, conn)
             {
-                CommandTimeout = 15 // seconds
+                CommandTimeout = 15
             };
 
             await using var reader = await cmd.ExecuteReaderAsync();
@@ -418,7 +487,6 @@ public class DatabasePlugin
             if (rows.Count == 0)
                 return "Query executed successfully but returned no rows.";
 
-            // Cap at 200 rows to avoid flooding the context window
             var subset = rows.Take(200).ToList();
             var capped = rows.Count > 200 ? $"\n[Note: results capped at 200 rows out of {rows.Count} total]" : "";
 
@@ -434,53 +502,3 @@ public class DatabasePlugin
         }
     }
 }
-
-/*
-=============================================================================
-EXAMPLE USAGE
-=============================================================================
-
-POST http://localhost:5000/api/chat
-Content-Type: application/json
-
-{
-  "question": "How many orders were placed last month and what was the total revenue?"
-}
-
---- Response ---
-{
-  "answer": "Last month there were 1,243 orders with a total revenue of $87,450.00. The average order value was $70.35.",
-  "sqlGenerated": "SELECT COUNT(*) AS order_count, SUM(total_amount) AS revenue FROM orders WHERE created_at >= date_trunc('month', now() - interval '1 month') AND created_at < date_trunc('month', now())",
-  "success": true
-}
-
---- Multi-turn (follow-up question) ---
-{
-  "question": "Break that down by product category",
-  "history": [
-    { "role": "user",      "content": "How many orders were placed last month?" },
-    { "role": "assistant", "content": "Last month there were 1,243 orders..." }
-  ]
-}
-
-=============================================================================
-HEALTH CHECK
-=============================================================================
-
-GET http://localhost:5000/api/chat/health
-→ { "status": "healthy", "model": "llama3.2", "response": "OK" }
-
-=============================================================================
-MODEL GUIDE
-=============================================================================
-
-RAM     | Best model          | Notes
---------|---------------------|----------------------------------------------
-8 GB    | llama3.2 (3B)       | Fast, good for simple queries
-16 GB   | mistral (7B)        | Better SQL accuracy on complex joins
-32 GB+  | llama3.1:8b / phi4  | Best reasoning, handles ambiguous questions
-
-Switch model: set Ollama__ModelId in appsettings.json or env var, restart app.
-
-=============================================================================
-*/
