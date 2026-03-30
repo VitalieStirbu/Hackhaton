@@ -1,21 +1,21 @@
-﻿// DatabaseChatApi.cs
-// Single-file .NET 8 Minimal API — AI chat over PostgreSQL using Ollama (free, local)
+// DatabaseChatApi.cs
+// Single-file .NET 9 Minimal API — AI chat over PostgreSQL using GitHub Models
 //
 // Required NuGet packages:
 //   dotnet add package Microsoft.SemanticKernel --version 1.21.0
-//   dotnet add package Microsoft.SemanticKernel.Connectors.Ollama --version 1.21.0-alpha
+//   dotnet add package Microsoft.SemanticKernel.Connectors.OpenAI --version 1.21.0
 //   dotnet add package Npgsql --version 8.0.3
 //
 // Prerequisites:
-//   1. Install Ollama: https://ollama.com
-//   2. Pull a model: ollama pull llama3.2   (or mistral, phi4-mini)
-//   3. Ollama runs automatically at http://localhost:11434
+//   1. A GitHub account with Copilot access
+//   2. A GitHub Personal Access Token (PAT) from https://github.com/settings/tokens
 //
 // Configuration (appsettings.json or environment variables):
 //   ConnectionStrings__Postgres = "Host=localhost;Port=5432;Database=yourdb;Username=youruser;Password=yourpass"
-//   Ollama__ModelId             = "llama3.2"          (default)
-//   Ollama__Endpoint            = "http://localhost:11434"  (default)
+//   GitHub__Token               = "ghp_your_token_here"
+//   GitHub__ModelId              = "gpt-4o"            (default)
 
+using System.ClientModel;
 using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
 using Npgsql;
+using OpenAI;
 
 // ---------------------------------------------------------------------------
 // App bootstrap
@@ -32,16 +33,21 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Missing ConnectionStrings__Postgres");
 
-var ollamaModel = builder.Configuration["Ollama:ModelId"] ?? "mistral";
-var ollamaEndpoint = builder.Configuration["Ollama:Endpoint"] ?? "http://localhost:11434";
+var githubToken = builder.Configuration["GitHub:Token"]
+    ?? throw new InvalidOperationException("Missing GitHub__Token — set a GitHub PAT in appsettings.json or environment variables");
+var modelId = builder.Configuration["GitHub:ModelId"] ?? "gpt-4o";
 
-// Register Semantic Kernel with the Ollama connector and our DB plugin
-#pragma warning disable SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
+var openAiClient = new OpenAIClient(
+    new ApiKeyCredential(githubToken),
+    new OpenAIClientOptions
+    {
+        Endpoint = new Uri("https://models.inference.ai.azure.com")
+    });
+
 builder.Services
     .AddKernel()
-    .AddOllamaChatCompletion(ollamaModel, new Uri(ollamaEndpoint))
+    .AddOpenAIChatCompletion(modelId, openAiClient)
     .Plugins.AddFromObject(new DatabasePlugin(connectionString), "database");
-#pragma warning restore SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
 
 builder.Services.AddScoped<DatabaseChatService>();
 builder.Services.AddEndpointsApiExplorer();
@@ -52,7 +58,7 @@ var app = builder.Build();
 // Endpoints
 // ---------------------------------------------------------------------------
 
-// Health check — verifies Ollama is reachable
+// Health check — verifies GitHub Models API is reachable
 app.MapGet("/api/chat/health", async (Kernel kernel) =>
 {
     try
@@ -61,11 +67,11 @@ app.MapGet("/api/chat/health", async (Kernel kernel) =>
         var history = new ChatHistory();
         history.AddUserMessage("Reply with only the word: OK");
         var result = await chat.GetChatMessageContentAsync(history);
-        return Results.Ok(new { status = "healthy", model = ollamaModel, response = result.Content });
+        return Results.Ok(new { status = "healthy", model = modelId, response = result.Content });
     }
     catch (Exception ex)
     {
-        return Results.Problem($"Ollama not reachable: {ex.Message}");
+        return Results.Problem($"GitHub Models API not reachable: {ex.Message}");
     }
 });
 
@@ -468,19 +474,20 @@ HEALTH CHECK
 =============================================================================
 
 GET http://localhost:5000/api/chat/health
-→ { "status": "healthy", "model": "llama3.2", "response": "OK" }
+→ { "status": "healthy", "model": "gpt-4o", "response": "OK" }
 
 =============================================================================
-MODEL GUIDE
+MODEL GUIDE (GitHub Models)
 =============================================================================
 
-RAM     | Best model          | Notes
---------|---------------------|----------------------------------------------
-8 GB    | llama3.2 (3B)       | Fast, good for simple queries
-16 GB   | mistral (7B)        | Better SQL accuracy on complex joins
-32 GB+  | llama3.1:8b / phi4  | Best reasoning, handles ambiguous questions
+Model           | Notes
+----------------|----------------------------------------------
+gpt-4o          | Best reasoning, complex SQL generation
+gpt-4o-mini     | Fast, cheap, good for simpler queries
+o3-mini         | Strong reasoning at lower cost
+Mistral-large   | Good open-weight alternative
 
-Switch model: set Ollama__ModelId in appsettings.json or env var, restart app.
+Switch model: set GitHub__ModelId in appsettings.json or env var, restart app.
 
 =============================================================================
 */
