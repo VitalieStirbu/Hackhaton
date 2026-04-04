@@ -1,4 +1,4 @@
-﻿// DatabaseChatApi.cs
+// DatabaseChatApi.cs
 // Single-file .NET 8 Minimal API — AI chat over PostgreSQL using Ollama (free, local)
 //
 // Required NuGet packages:
@@ -111,12 +111,14 @@ public class DatabaseChatService
 {
     private readonly Kernel _kernel;
     private readonly string _connectionString;
+    private readonly ILogger<DatabaseChatService> _logger;
     private const int MaxIterations = 6;
 
-    public DatabaseChatService(Kernel kernel, IConfiguration config)
+    public DatabaseChatService(Kernel kernel, IConfiguration config, ILogger<DatabaseChatService> logger)
     {
         _kernel = kernel;
         _connectionString = config.GetConnectionString("Postgres")!;
+        _logger = logger;
     }
 
     public async Task<ChatResponse> AskAsync(string userQuestion, List<ChatMessage>? history = null)
@@ -125,33 +127,99 @@ public class DatabaseChatService
         var dbPlugin = new DatabasePlugin(_connectionString);
         var chatHistory = new ChatHistory();
 
-        // System prompt — defines the agent's behaviour and tool protocol
+        // System prompt — defines the agent's behaviour, schema, and tool protocol
         chatHistory.AddSystemMessage(@"
 You are a helpful data assistant. Users ask questions in plain English and you answer
 them using real data from a PostgreSQL database.
 
-You have exactly two tools. To use them, respond using this EXACT format:
+Here is the database schema:
 
---- To get the schema (ALWAYS do this first):
-TOOL: get_schema
+TABLE: car
+  id (integer, nullable)
+  make (character varying, nullable)
+  model (character varying, nullable)
+  price (character varying, nullable)
 
---- To run a SQL query:
+TABLE: categories
+  id (integer, not null) [PK]
+  name (character varying, not null)
+  description (text, nullable)
+
+TABLE: customers
+  id (integer, not null) [PK]
+  first_name (character varying, not null)
+  last_name (character varying, not null)
+  email (character varying, not null)
+  city (character varying, nullable)
+  country (character varying, nullable)
+  joined_at (timestamp without time zone, nullable)
+
+TABLE: departments
+  id (integer, not null) [PK]
+  name (character varying, not null)
+  budget (numeric, not null)
+  created_at (timestamp without time zone, nullable)
+
+TABLE: employees
+  id (integer, not null) [PK]
+  first_name (character varying, not null)
+  last_name (character varying, not null)
+  email (character varying, not null)
+  department_id (integer, nullable) -> departments.id
+  job_title (character varying, nullable)
+  salary (numeric, nullable)
+  hire_date (date, nullable)
+  is_active (boolean, nullable)
+
+TABLE: order_items
+  id (integer, not null) [PK]
+  order_id (integer, nullable) -> orders.id
+  product_id (integer, nullable) -> products.id
+  quantity (integer, not null)
+  unit_price (numeric, not null)
+
+TABLE: orders
+  id (integer, not null) [PK]
+  customer_id (integer, nullable) -> customers.id
+  employee_id (integer, nullable) -> employees.id
+  status (character varying, nullable)
+  total_amount (numeric, nullable)
+  created_at (timestamp without time zone, nullable)
+
+TABLE: person
+  first_name (character varying, nullable)
+  last_name (character varying, nullable)
+  email (character varying, nullable)
+  date_of_birth (date, nullable)
+  country (character varying, nullable)
+  gender (character varying, nullable)
+  id (bigint, not null) [PK]
+
+TABLE: products
+  id (integer, not null) [PK]
+  name (character varying, not null)
+  category_id (integer, nullable) -> categories.id
+  price (numeric, not null)
+  stock_qty (integer, nullable)
+  is_active (boolean, nullable)
+  created_at (timestamp without time zone, nullable)
+
+You have one tool to run SQL queries. To use it, respond using this EXACT format:
+
 TOOL: execute_query
 SQL: SELECT your_query_here;
 
---- To give the final answer to the user:
+To give the final answer to the user:
 ANSWER: your plain English answer here
 
 Rules:
-- ALWAYS call get_schema before writing any SQL. Never guess table/column names.
+- Use the schema above to write correct SQL. Never guess table or column names.
 - Only write SELECT queries. Never INSERT, UPDATE, DELETE, DROP, or ALTER.
 - Write clean PostgreSQL-compatible SQL.
 - After receiving query results, always reply with ANSWER: followed by a concise,
   human-friendly summary of the data. Include numbers, counts, or totals when relevant.
 - If the question cannot be answered from the data, say so clearly in the ANSWER.
 - Never fabricate data.
-
-Start every new question by calling get_schema.
 ");
 
         // Inject prior conversation turns for multi-turn support
@@ -165,6 +233,7 @@ Start every new question by calling get_schema.
         }
 
         chatHistory.AddUserMessage(userQuestion);
+        _logger.LogInformation("💬 User question: {Question}", userQuestion);
 
         string? finalAnswer = null;
         string? sqlGenerated = null;
@@ -172,19 +241,15 @@ Start every new question by calling get_schema.
         // Agentic loop — the model calls tools until it produces ANSWER:
         for (int i = 0; i < MaxIterations; i++)
         {
+            _logger.LogInformation("🔄 Iteration {Iteration}/{Max} — calling model...", i + 1, MaxIterations);
+
             var result = await chatService.GetChatMessageContentAsync(chatHistory);
             var response = result.Content?.Trim() ?? "";
 
+            _logger.LogInformation("🤖 Model response:\n{Response}", response);
+
             // Always add the model's response to history so it has context
             chatHistory.AddAssistantMessage(response);
-
-            // --- Tool: get_schema ---
-            if (response.Contains("TOOL: get_schema", StringComparison.OrdinalIgnoreCase))
-            {
-                var schema = await dbPlugin.GetSchemaAsync();
-                chatHistory.AddUserMessage($"[Schema result]\n{schema}");
-                continue;
-            }
 
             // --- Tool: execute_query ---
             if (response.Contains("TOOL: execute_query", StringComparison.OrdinalIgnoreCase))
@@ -192,12 +257,15 @@ Start every new question by calling get_schema.
                 var sql = ExtractSql(response);
                 if (string.IsNullOrWhiteSpace(sql))
                 {
+                    _logger.LogWarning("⚠️ Could not parse SQL from model response");
                     chatHistory.AddUserMessage("[Error] Could not parse SQL from your response. Please retry with the exact format:\nTOOL: execute_query\nSQL: <your query>");
                     continue;
                 }
 
                 sqlGenerated = sql;
+                _logger.LogInformation("🔧 Tool call: execute_query\n📝 SQL: {Sql}", sql);
                 var queryResult = await dbPlugin.ExecuteQueryAsync(sql);
+                _logger.LogInformation("📊 Query result:\n{Result}", queryResult);
                 chatHistory.AddUserMessage($"[Query result]\n{queryResult}");
                 continue;
             }
@@ -208,13 +276,18 @@ Start every new question by calling get_schema.
                 finalAnswer = response
                     .Split("ANSWER:", StringSplitOptions.None).Last()
                     .Trim();
+                _logger.LogInformation("✅ Final answer: {Answer}", finalAnswer);
                 break;
             }
 
             // Model responded with something unexpected — nudge it back on track
+            _logger.LogWarning("❓ Model did not call a tool or provide an answer — nudging...");
             chatHistory.AddUserMessage(
                 "[System] Please continue. Either call a tool or provide ANSWER: with your response.");
         }
+
+        if (finalAnswer is null)
+            _logger.LogWarning("⛔ Model exhausted {Max} iterations without producing an answer", MaxIterations);
 
         return new ChatResponse(
             Answer: finalAnswer ?? "The assistant could not produce an answer. Try rephrasing your question.",
@@ -264,104 +337,6 @@ public class DatabasePlugin
     public DatabasePlugin(string connectionString)
     {
         _connectionString = connectionString;
-    }
-
-    [KernelFunction("get_schema")]
-    [Description("Returns the full database schema: tables, columns, types, nullability, primary keys, and foreign key relationships. Always call this before writing any SQL.")]
-    public async Task<string> GetSchemaAsync()
-    {
-        var sb = new StringBuilder();
-
-        await using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-
-        // 1. Get all user tables in public schema
-        var tables = new List<string>();
-        const string tablesQuery = """
-            SELECT table_name
-            FROM   information_schema.tables
-            WHERE  table_schema = 'public'
-              AND  table_type   = 'BASE TABLE'
-            ORDER  BY table_name
-            """;
-
-        await using (var cmd = new NpgsqlCommand(tablesQuery, conn))
-        await using (var rdr = await cmd.ExecuteReaderAsync())
-            while (await rdr.ReadAsync())
-                tables.Add(rdr.GetString(0));
-
-        if (tables.Count == 0)
-            return "No tables found in the public schema.";
-
-        // 2. For each table, get columns + PK + FK metadata
-        foreach (var table in tables)
-        {
-            sb.AppendLine($"TABLE: {table}");
-
-            const string columnsQuery = """
-                SELECT
-                    c.column_name,
-                    c.data_type,
-                    c.is_nullable,
-                    CASE WHEN pk.column_name IS NOT NULL THEN 'PK' ELSE '' END   AS key_type,
-                    COALESCE(fk.foreign_table || '.' || fk.foreign_column, '')   AS fk_ref
-                FROM information_schema.columns c
-
-                LEFT JOIN (
-                    SELECT ku.column_name
-                    FROM   information_schema.table_constraints   tc
-                    JOIN   information_schema.key_column_usage    ku
-                           ON  tc.constraint_name = ku.constraint_name
-                           AND tc.table_schema    = ku.table_schema
-                    WHERE  tc.table_name      = @table
-                      AND  tc.table_schema    = 'public'
-                      AND  tc.constraint_type = 'PRIMARY KEY'
-                ) pk ON c.column_name = pk.column_name
-
-                LEFT JOIN (
-                    SELECT
-                        kcu.column_name,
-                        ccu.table_name  AS foreign_table,
-                        ccu.column_name AS foreign_column
-                    FROM   information_schema.table_constraints         tc
-                    JOIN   information_schema.key_column_usage          kcu
-                           ON  tc.constraint_name = kcu.constraint_name
-                           AND tc.table_schema    = kcu.table_schema
-                    JOIN   information_schema.constraint_column_usage   ccu
-                           ON  tc.constraint_name = ccu.constraint_name
-                    WHERE  tc.table_name      = @table
-                      AND  tc.table_schema    = 'public'
-                      AND  tc.constraint_type = 'FOREIGN KEY'
-                ) fk ON c.column_name = fk.column_name
-
-                WHERE  c.table_name   = @table
-                  AND  c.table_schema = 'public'
-                ORDER  BY c.ordinal_position
-                """;
-
-            await using var cmd = new NpgsqlCommand(columnsQuery, conn);
-            cmd.Parameters.AddWithValue("table", table);
-            await using var rdr = await cmd.ExecuteReaderAsync();
-
-            while (await rdr.ReadAsync())
-            {
-                var col = rdr.GetString(0);
-                var type = rdr.GetString(1);
-                var nullable = rdr.GetString(2) == "YES" ? "nullable" : "not null";
-                var keyType = rdr.GetString(3);
-                var fkRef = rdr.GetString(4);
-
-                var line = $"  {col} ({type}, {nullable})";
-                if (!string.IsNullOrEmpty(keyType)) line += $" [{keyType}]";
-                if (!string.IsNullOrEmpty(fkRef)) line += $" -> {fkRef}";
-
-                sb.AppendLine(line);
-            }
-
-            sb.AppendLine();
-        }
-
-        return sb.ToString();
     }
 
     [KernelFunction("execute_query")]
