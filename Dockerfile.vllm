@@ -1,0 +1,59 @@
+# =============================================================================
+# vLLM + Gemma 4 E4B  —  OpenAI-compatible inference server
+# =============================================================================
+#
+# Prerequisites
+#   - Docker Desktop with WSL 2 backend
+#   - NVIDIA GPU drivers installed on the host
+#   - NVIDIA Container Toolkit (comes with Docker Desktop on Windows)
+#
+# Build
+#   docker build -f Dockerfile.vllm -t hackhaton-vllm .
+#
+# Run
+#   docker run -d --gpus all \
+#     --name vllm-gemma4 \
+#     -p 8000:8000 \
+#     --shm-size=4g \
+#     -v ~/.cache/huggingface:/root/.cache/huggingface \
+#     hackhaton-vllm
+#
+#   On PowerShell replace the volume mount with:
+#     -v "$env:USERPROFILE/.cache/huggingface:/root/.cache/huggingface"
+#
+# Notes
+#   - First run downloads ~16 GB of model weights from Hugging Face.
+#     The -v mount caches them so subsequent starts are fast.
+#   - Startup takes several minutes (model load + torch.compile + CUDA graphs).
+#   - The API is available at http://localhost:8000/v1/chat/completions
+#   - The model is served as "google/gemma-4-31b-it" so the .NET app's
+#     appsettings.json works without changes.
+#   - Requires a 24 GB+ NVIDIA GPU (tested on RTX 5090).
+#     For an 80 GB GPU, swap the model to google/gemma-4-31B-it.
+#
+# Override flags at runtime (example: shorter context):
+#   docker run ... hackhaton-vllm --max-model-len 4096
+#
+# Verify the server is ready:
+#   curl http://localhost:8000/v1/models
+# =============================================================================
+
+FROM vllm/vllm-openai:gemma4
+
+ENV VLLM_LOGGING_LEVEL=INFO
+
+EXPOSE 8000
+
+ENTRYPOINT ["vllm", "serve", "google/gemma-4-E4B-it"]
+
+CMD [ \
+    "--served-model-name", "google/gemma-4-31b-it", \
+    "--max-model-len", "8192", \
+    "--gpu-memory-utilization", "0.90", \
+    "--limit-mm-per-prompt", "{\"image\":0,\"audio\":0}", \
+    "--enable-auto-tool-choice", \
+    "--tool-call-parser", "gemma4", \
+    "--reasoning-parser", "gemma4", \
+    "--host", "0.0.0.0", \
+    "--port", "8000" \
+]

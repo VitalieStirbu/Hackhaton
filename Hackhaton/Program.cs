@@ -1,27 +1,24 @@
 // DatabaseChatApi.cs
-// Single-file .NET 8 Minimal API — AI chat over PostgreSQL using Ollama (free, local)
+// Single-file .NET 9 Minimal API — AI chat over PostgreSQL using vLLM (Docker)
+//
+// Features:
+//   - Native OpenAI function calling (tools API) for SQL execution
+//   - Thinking / reasoning mode (Gemma 4 structured reasoning)
+//   - Streaming endpoint with Server-Sent Events
 //
 // Required NuGet packages:
-//   dotnet add package Microsoft.SemanticKernel --version 1.21.0
-//   dotnet add package Microsoft.SemanticKernel.Connectors.Ollama --version 1.21.0-alpha
 //   dotnet add package Npgsql --version 8.0.3
-//
-// Prerequisites:
-//   1. Install Ollama: https://ollama.com
-//   2. Pull a model: ollama pull llama3.2   (or mistral, phi4-mini)
-//   3. Ollama runs automatically at http://localhost:11434
 //
 // Configuration (appsettings.json or environment variables):
 //   ConnectionStrings__Postgres = "Host=localhost;Port=5432;Database=yourdb;Username=youruser;Password=yourpass"
-//   Ollama__ModelId             = "llama3.2"          (default)
-//   Ollama__Endpoint            = "http://localhost:11434"  (default)
+//   Vllm__ModelId              = "google/gemma-4-31b-it"
+//   Vllm__Endpoint             = "http://localhost:8000"
 
-using System.ComponentModel;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
 using Npgsql;
 
 // ---------------------------------------------------------------------------
@@ -32,16 +29,16 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Missing ConnectionStrings__Postgres");
 
-var ollamaModel = builder.Configuration["Ollama:ModelId"] ?? "mistral";
-var ollamaEndpoint = builder.Configuration["Ollama:Endpoint"] ?? "http://localhost:11434";
+var vllmModel = builder.Configuration["Vllm:ModelId"] ?? "google/gemma-4-31b-it";
+var vllmEndpoint = builder.Configuration["Vllm:Endpoint"] ?? "http://localhost:8000";
 
-// Register Semantic Kernel with the Ollama connector and our DB plugin
-#pragma warning disable SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
-builder.Services
-    .AddKernel()
-    .AddOllamaChatCompletion(ollamaModel, new Uri(ollamaEndpoint))
-    .Plugins.AddFromObject(new DatabasePlugin(connectionString), "database");
-#pragma warning restore SKEXP0070 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
+builder.Services.AddSingleton(new VllmSettings(vllmModel, vllmEndpoint));
+
+builder.Services.AddHttpClient("vllm", client =>
+{
+    client.BaseAddress = new Uri(vllmEndpoint);
+    client.Timeout = TimeSpan.FromMinutes(5);
+});
 
 builder.Services.AddScoped<DatabaseChatService>();
 builder.Services.AddEndpointsApiExplorer();
@@ -52,24 +49,30 @@ var app = builder.Build();
 // Endpoints
 // ---------------------------------------------------------------------------
 
-// Health check — verifies Ollama is reachable
-app.MapGet("/api/chat/health", async (Kernel kernel) =>
+app.MapGet("/api/chat/health", async (IHttpClientFactory httpFactory, VllmSettings settings) =>
 {
     try
     {
-        var chat = kernel.GetRequiredService<IChatCompletionService>();
-        var history = new ChatHistory();
-        history.AddUserMessage("Reply with only the word: OK");
-        var result = await chat.GetChatMessageContentAsync(history);
-        return Results.Ok(new { status = "healthy", model = ollamaModel, response = result.Content });
+        var client = httpFactory.CreateClient("vllm");
+        var requestBody = new
+        {
+            model = settings.ModelId,
+            messages = new[] { new { role = "user", content = "Reply with only the word: OK" } },
+            temperature = 0.0,
+            max_tokens = 10
+        };
+        var response = await client.PostAsJsonAsync("/v1/chat/completions", requestBody);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<VllmChatResponse>();
+        var text = result?.Choices?.FirstOrDefault()?.Message?.Content;
+        return Results.Ok(new { status = "healthy", model = settings.ModelId, response = text });
     }
     catch (Exception ex)
     {
-        return Results.Problem($"Ollama not reachable: {ex.Message}");
+        return Results.Problem($"vLLM not reachable: {ex.Message}");
     }
 });
 
-// Main chat endpoint
 app.MapPost("/api/chat", async (
     [FromBody] AskRequest request,
     DatabaseChatService chatService) =>
@@ -81,256 +84,502 @@ app.MapPost("/api/chat", async (
     return Results.Ok(response);
 });
 
+app.MapPost("/api/chat/stream", async (
+    HttpContext httpContext,
+    [FromBody] AskRequest request,
+    DatabaseChatService chatService) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Question))
+    {
+        httpContext.Response.StatusCode = 400;
+        await httpContext.Response.WriteAsJsonAsync(new { error = "Question is required." });
+        return;
+    }
+
+    httpContext.Response.ContentType = "text/event-stream";
+    httpContext.Response.Headers.CacheControl = "no-cache";
+    httpContext.Response.Headers.Connection = "keep-alive";
+
+    await chatService.AskStreamingAsync(
+        request.Question,
+        request.History,
+        httpContext.Response,
+        httpContext.RequestAborted);
+});
+
 app.Run();
 
 // ---------------------------------------------------------------------------
-// Models
+// Configuration & request/response models
 // ---------------------------------------------------------------------------
+
+public record VllmSettings(string ModelId, string Endpoint);
 
 public record AskRequest(
     string Question,
-    List<ChatMessage>? History = null   // optional — pass for multi-turn conversations
+    List<ChatMessage>? History = null
 );
 
 public record ChatMessage(
-    string Role,     // "user" | "assistant"
+    string Role,
     string Content
 );
 
 public record ChatResponse(
     string Answer,
-    string? SqlGenerated,  // the SQL the model actually ran — useful for debugging
+    string? SqlGenerated,
+    string? Reasoning,
     bool Success
 );
 
 // ---------------------------------------------------------------------------
-// DatabaseChatService  — orchestrates the agentic loop
+// OpenAI-compatible response models
+// ---------------------------------------------------------------------------
+
+public class VllmChatResponse
+{
+    [JsonPropertyName("choices")]
+    public List<VllmChoice>? Choices { get; set; }
+}
+
+public class VllmChoice
+{
+    [JsonPropertyName("message")]
+    public VllmMessage? Message { get; set; }
+
+    [JsonPropertyName("finish_reason")]
+    public string? FinishReason { get; set; }
+}
+
+public class VllmMessage
+{
+    [JsonPropertyName("role")]
+    public string? Role { get; set; }
+
+    [JsonPropertyName("content")]
+    public string? Content { get; set; }
+
+    [JsonPropertyName("reasoning_content")]
+    public string? ReasoningContent { get; set; }
+
+    [JsonPropertyName("tool_calls")]
+    public List<VllmToolCall>? ToolCalls { get; set; }
+}
+
+public class VllmToolCall
+{
+    [JsonPropertyName("id")]
+    public string? Id { get; set; }
+
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
+    [JsonPropertyName("function")]
+    public VllmFunctionCall? Function { get; set; }
+}
+
+public class VllmFunctionCall
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("arguments")]
+    public string? Arguments { get; set; }
+}
+
+// ---------------------------------------------------------------------------
+// Tool definition (OpenAI tools format)
+// ---------------------------------------------------------------------------
+
+public static class ToolDefinitions
+{
+    public static readonly object ExecuteQueryTool = new
+    {
+        type = "function",
+        function = new
+        {
+            name = "execute_query",
+            description = "Execute a read-only SQL SELECT query against the PostgreSQL database and return the results as JSON.",
+            parameters = new
+            {
+                type = "object",
+                properties = new
+                {
+                    sql_query = new
+                    {
+                        type = "string",
+                        description = "A PostgreSQL-compatible SELECT query. Only SELECT or WITH...SELECT queries are allowed."
+                    }
+                },
+                required = new[] { "sql_query" }
+            }
+        }
+    };
+
+    public static readonly object[] All = [ExecuteQueryTool];
+}
+
+// ---------------------------------------------------------------------------
+// DatabaseChatService — orchestrates the agentic loop
 // ---------------------------------------------------------------------------
 
 public class DatabaseChatService
 {
-    private readonly Kernel _kernel;
+    private readonly IHttpClientFactory _httpFactory;
+    private readonly VllmSettings _settings;
     private readonly string _connectionString;
     private readonly ILogger<DatabaseChatService> _logger;
     private const int MaxIterations = 6;
 
-    public DatabaseChatService(Kernel kernel, IConfiguration config, ILogger<DatabaseChatService> logger)
+    private static readonly JsonSerializerOptions JsonOpts = new()
     {
-        _kernel = kernel;
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private const string SystemPrompt = """
+        You are a helpful data assistant. Users ask questions in plain English and you answer
+        them using real data from a PostgreSQL database.
+
+        Here is the database schema:
+
+        TABLE: car
+          id (integer, nullable)
+          make (character varying, nullable)
+          model (character varying, nullable)
+          price (character varying, nullable)
+
+        TABLE: categories
+          id (integer, not null) [PK]
+          name (character varying, not null)
+          description (text, nullable)
+
+        TABLE: customers
+          id (integer, not null) [PK]
+          first_name (character varying, not null)
+          last_name (character varying, not null)
+          email (character varying, not null)
+          city (character varying, nullable)
+          country (character varying, nullable)
+          joined_at (timestamp without time zone, nullable)
+
+        TABLE: departments
+          id (integer, not null) [PK]
+          name (character varying, not null)
+          budget (numeric, not null)
+          created_at (timestamp without time zone, nullable)
+
+        TABLE: employees
+          id (integer, not null) [PK]
+          first_name (character varying, not null)
+          last_name (character varying, not null)
+          email (character varying, not null)
+          department_id (integer, nullable) -> departments.id
+          job_title (character varying, nullable)
+          salary (numeric, nullable)
+          hire_date (date, nullable)
+          is_active (boolean, nullable)
+
+        TABLE: order_items
+          id (integer, not null) [PK]
+          order_id (integer, nullable) -> orders.id
+          product_id (integer, nullable) -> products.id
+          quantity (integer, not null)
+          unit_price (numeric, not null)
+
+        TABLE: orders
+          id (integer, not null) [PK]
+          customer_id (integer, nullable) -> customers.id
+          employee_id (integer, nullable) -> employees.id
+          status (character varying, nullable)
+          total_amount (numeric, nullable)
+          created_at (timestamp without time zone, nullable)
+
+        TABLE: person
+          first_name (character varying, nullable)
+          last_name (character varying, nullable)
+          email (character varying, nullable)
+          date_of_birth (date, nullable)
+          country (character varying, nullable)
+          gender (character varying, nullable)
+          id (bigint, not null) [PK]
+
+        TABLE: products
+          id (integer, not null) [PK]
+          name (character varying, not null)
+          category_id (integer, nullable) -> categories.id
+          price (numeric, not null)
+          stock_qty (integer, nullable)
+          is_active (boolean, nullable)
+          created_at (timestamp without time zone, nullable)
+
+        You have the execute_query tool to run SQL queries against this database.
+
+        Rules:
+        - Use the schema above to write correct SQL. Never guess table or column names.
+        - Only write SELECT queries. Never INSERT, UPDATE, DELETE, DROP, or ALTER.
+        - Write clean PostgreSQL-compatible SQL.
+        - After receiving query results, provide a concise, human-friendly summary.
+          Include numbers, counts, or totals when relevant.
+        - If the question cannot be answered from the data, say so clearly.
+        - Never fabricate data.
+        """;
+
+    public DatabaseChatService(
+        IHttpClientFactory httpFactory,
+        VllmSettings settings,
+        IConfiguration config,
+        ILogger<DatabaseChatService> logger)
+    {
+        _httpFactory = httpFactory;
+        _settings = settings;
         _connectionString = config.GetConnectionString("Postgres")!;
         _logger = logger;
     }
 
-    public async Task<ChatResponse> AskAsync(string userQuestion, List<ChatMessage>? history = null)
+    private List<object> BuildInitialMessages(string userQuestion, List<ChatMessage>? history)
     {
-        var chatService = _kernel.GetRequiredService<IChatCompletionService>();
-        var dbPlugin = new DatabasePlugin(_connectionString);
-        var chatHistory = new ChatHistory();
+        var messages = new List<object> { new { role = "system", content = SystemPrompt } };
 
-        // System prompt — defines the agent's behaviour, schema, and tool protocol
-        chatHistory.AddSystemMessage(@"
-You are a helpful data assistant. Users ask questions in plain English and you answer
-them using real data from a PostgreSQL database.
-
-Here is the database schema:
-
-TABLE: car
-  id (integer, nullable)
-  make (character varying, nullable)
-  model (character varying, nullable)
-  price (character varying, nullable)
-
-TABLE: categories
-  id (integer, not null) [PK]
-  name (character varying, not null)
-  description (text, nullable)
-
-TABLE: customers
-  id (integer, not null) [PK]
-  first_name (character varying, not null)
-  last_name (character varying, not null)
-  email (character varying, not null)
-  city (character varying, nullable)
-  country (character varying, nullable)
-  joined_at (timestamp without time zone, nullable)
-
-TABLE: departments
-  id (integer, not null) [PK]
-  name (character varying, not null)
-  budget (numeric, not null)
-  created_at (timestamp without time zone, nullable)
-
-TABLE: employees
-  id (integer, not null) [PK]
-  first_name (character varying, not null)
-  last_name (character varying, not null)
-  email (character varying, not null)
-  department_id (integer, nullable) -> departments.id
-  job_title (character varying, nullable)
-  salary (numeric, nullable)
-  hire_date (date, nullable)
-  is_active (boolean, nullable)
-
-TABLE: order_items
-  id (integer, not null) [PK]
-  order_id (integer, nullable) -> orders.id
-  product_id (integer, nullable) -> products.id
-  quantity (integer, not null)
-  unit_price (numeric, not null)
-
-TABLE: orders
-  id (integer, not null) [PK]
-  customer_id (integer, nullable) -> customers.id
-  employee_id (integer, nullable) -> employees.id
-  status (character varying, nullable)
-  total_amount (numeric, nullable)
-  created_at (timestamp without time zone, nullable)
-
-TABLE: person
-  first_name (character varying, nullable)
-  last_name (character varying, nullable)
-  email (character varying, nullable)
-  date_of_birth (date, nullable)
-  country (character varying, nullable)
-  gender (character varying, nullable)
-  id (bigint, not null) [PK]
-
-TABLE: products
-  id (integer, not null) [PK]
-  name (character varying, not null)
-  category_id (integer, nullable) -> categories.id
-  price (numeric, not null)
-  stock_qty (integer, nullable)
-  is_active (boolean, nullable)
-  created_at (timestamp without time zone, nullable)
-
-You have one tool to run SQL queries. To use it, respond using this EXACT format:
-
-TOOL: execute_query
-SQL: SELECT your_query_here;
-
-To give the final answer to the user:
-ANSWER: your plain English answer here
-
-Rules:
-- Use the schema above to write correct SQL. Never guess table or column names.
-- Only write SELECT queries. Never INSERT, UPDATE, DELETE, DROP, or ALTER.
-- Write clean PostgreSQL-compatible SQL.
-- After receiving query results, always reply with ANSWER: followed by a concise,
-  human-friendly summary of the data. Include numbers, counts, or totals when relevant.
-- If the question cannot be answered from the data, say so clearly in the ANSWER.
-- Never fabricate data.
-");
-
-        // Inject prior conversation turns for multi-turn support
         if (history is { Count: > 0 })
         {
             foreach (var msg in history)
-            {
-                if (msg.Role == "user") chatHistory.AddUserMessage(msg.Content);
-                else if (msg.Role == "assistant") chatHistory.AddAssistantMessage(msg.Content);
-            }
+                messages.Add(new { role = msg.Role, content = msg.Content });
         }
 
-        chatHistory.AddUserMessage(userQuestion);
-        _logger.LogInformation("💬 User question: {Question}", userQuestion);
+        messages.Add(new { role = "user", content = userQuestion });
+        return messages;
+    }
+
+    private object BuildRequestBody(object[] messages) => new
+    {
+        model = _settings.ModelId,
+        messages,
+        tools = ToolDefinitions.All,
+        temperature = 0.0,
+        max_tokens = 4096,
+        chat_template_kwargs = new { enable_thinking = true }
+    };
+
+    // -----------------------------------------------------------------------
+    // Non-streaming endpoint
+    // -----------------------------------------------------------------------
+
+    public async Task<ChatResponse> AskAsync(string userQuestion, List<ChatMessage>? history = null)
+    {
+        var dbPlugin = new DatabasePlugin(_connectionString);
+        var messages = BuildInitialMessages(userQuestion, history);
+
+        _logger.LogInformation("User question: {Question}", userQuestion);
 
         string? finalAnswer = null;
         string? sqlGenerated = null;
+        string? reasoning = null;
 
-        // Agentic loop — the model calls tools until it produces ANSWER:
         for (int i = 0; i < MaxIterations; i++)
         {
-            _logger.LogInformation("🔄 Iteration {Iteration}/{Max} — calling model...", i + 1, MaxIterations);
+            _logger.LogInformation("Iteration {Iteration}/{Max}", i + 1, MaxIterations);
 
-            var result = await chatService.GetChatMessageContentAsync(chatHistory);
-            var response = result.Content?.Trim() ?? "";
+            var client = _httpFactory.CreateClient("vllm");
+            var body = BuildRequestBody(messages.ToArray());
 
-            _logger.LogInformation("🤖 Model response:\n{Response}", response);
+            var httpResp = await client.PostAsJsonAsync("/v1/chat/completions", body, JsonOpts);
+            httpResp.EnsureSuccessStatusCode();
 
-            // Always add the model's response to history so it has context
-            chatHistory.AddAssistantMessage(response);
+            var completion = await httpResp.Content.ReadFromJsonAsync<VllmChatResponse>();
+            var message = completion?.Choices?.FirstOrDefault()?.Message;
+            if (message is null) break;
 
-            // --- Tool: execute_query ---
-            if (response.Contains("TOOL: execute_query", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(message.ReasoningContent))
             {
-                var sql = ExtractSql(response);
-                if (string.IsNullOrWhiteSpace(sql))
-                {
-                    _logger.LogWarning("⚠️ Could not parse SQL from model response");
-                    chatHistory.AddUserMessage("[Error] Could not parse SQL from your response. Please retry with the exact format:\nTOOL: execute_query\nSQL: <your query>");
-                    continue;
-                }
+                reasoning = message.ReasoningContent;
+                _logger.LogInformation("Reasoning:\n{Reasoning}", reasoning);
+            }
 
-                sqlGenerated = sql;
-                _logger.LogInformation("🔧 Tool call: execute_query\n📝 SQL: {Sql}", sql);
-                var queryResult = await dbPlugin.ExecuteQueryAsync(sql);
-                _logger.LogInformation("📊 Query result:\n{Result}", queryResult);
-                chatHistory.AddUserMessage($"[Query result]\n{queryResult}");
+            if (message.ToolCalls is { Count: > 0 })
+            {
+                AppendAssistantToolCallMessage(messages, message);
+                sqlGenerated = await ExecuteToolCalls(messages, message.ToolCalls, dbPlugin);
                 continue;
             }
 
-            // --- Final answer ---
-            if (response.Contains("ANSWER:", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(message.Content))
             {
-                finalAnswer = response
-                    .Split("ANSWER:", StringSplitOptions.None).Last()
-                    .Trim();
-                _logger.LogInformation("✅ Final answer: {Answer}", finalAnswer);
+                finalAnswer = message.Content.Trim();
+                _logger.LogInformation("Final answer: {Answer}", finalAnswer);
                 break;
             }
 
-            // Model responded with something unexpected — nudge it back on track
-            _logger.LogWarning("❓ Model did not call a tool or provide an answer — nudging...");
-            chatHistory.AddUserMessage(
-                "[System] Please continue. Either call a tool or provide ANSWER: with your response.");
+            _logger.LogWarning("No tool call or answer — nudging model");
+            messages.Add(new { role = "user", content = "Please use the execute_query tool or provide your answer." });
         }
 
         if (finalAnswer is null)
-            _logger.LogWarning("⛔ Model exhausted {Max} iterations without producing an answer", MaxIterations);
+            _logger.LogWarning("Exhausted {Max} iterations without an answer", MaxIterations);
 
         return new ChatResponse(
             Answer: finalAnswer ?? "The assistant could not produce an answer. Try rephrasing your question.",
             SqlGenerated: sqlGenerated,
+            Reasoning: reasoning,
             Success: finalAnswer is not null
         );
     }
 
-    // Parses "SQL: SELECT ..." from the model's raw response
-    private static string? ExtractSql(string response)
+    // -----------------------------------------------------------------------
+    // Streaming endpoint (Server-Sent Events)
+    // -----------------------------------------------------------------------
+
+    public async Task AskStreamingAsync(
+        string userQuestion,
+        List<ChatMessage>? history,
+        HttpResponse httpResponse,
+        CancellationToken ct)
     {
-        var lines = response.Split('\n');
+        var dbPlugin = new DatabasePlugin(_connectionString);
+        var messages = BuildInitialMessages(userQuestion, history);
 
-        var sqlLineIndex = Array.FindIndex(lines,
-            l => l.TrimStart().StartsWith("SQL:", StringComparison.OrdinalIgnoreCase));
+        _logger.LogInformation("User question (stream): {Question}", userQuestion);
 
-        if (sqlLineIndex < 0) return null;
+        string? sqlGenerated = null;
+        string? reasoning = null;
 
-        // SQL may span multiple lines — collect until a blank line or end
-        var sb = new StringBuilder();
-        for (int i = sqlLineIndex; i < lines.Length; i++)
+        for (int i = 0; i < MaxIterations && !ct.IsCancellationRequested; i++)
         {
-            var line = i == sqlLineIndex
-                ? lines[i].Substring(lines[i].IndexOf("SQL:", StringComparison.OrdinalIgnoreCase) + 4).Trim()
-                : lines[i].Trim();
+            await WriteSseAsync(httpResponse, "status",
+                new { step = "thinking", iteration = i + 1, max = MaxIterations }, ct);
 
-            if (i > sqlLineIndex && string.IsNullOrWhiteSpace(line)) break;
-            if (!string.IsNullOrWhiteSpace(line)) sb.AppendLine(line);
+            var client = _httpFactory.CreateClient("vllm");
+            var body = BuildRequestBody(messages.ToArray());
+
+            var httpResp = await client.PostAsJsonAsync("/v1/chat/completions", body, JsonOpts, ct);
+            httpResp.EnsureSuccessStatusCode();
+
+            var completion = await httpResp.Content.ReadFromJsonAsync<VllmChatResponse>(ct);
+            var message = completion?.Choices?.FirstOrDefault()?.Message;
+            if (message is null) break;
+
+            if (!string.IsNullOrEmpty(message.ReasoningContent))
+            {
+                reasoning = message.ReasoningContent;
+                await WriteSseAsync(httpResponse, "reasoning", new { content = reasoning }, ct);
+            }
+
+            if (message.ToolCalls is { Count: > 0 })
+            {
+                AppendAssistantToolCallMessage(messages, message);
+
+                foreach (var tc in message.ToolCalls)
+                {
+                    if (tc.Function?.Name != "execute_query") continue;
+
+                    var sql = ExtractSqlArg(tc);
+                    sqlGenerated = sql;
+
+                    await WriteSseAsync(httpResponse, "tool_call",
+                        new { tool = "execute_query", sql }, ct);
+
+                    var result = await dbPlugin.ExecuteQueryAsync(sql);
+
+                    await WriteSseAsync(httpResponse, "tool_result",
+                        new { result }, ct);
+
+                    messages.Add(new { role = "tool", tool_call_id = tc.Id, content = result });
+                }
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(message.Content))
+            {
+                var answer = message.Content.Trim();
+                await WriteSseAsync(httpResponse, "answer", new { content = answer }, ct);
+                await WriteSseAsync(httpResponse, "done",
+                    new { answer, sqlGenerated, reasoning, success = true }, ct);
+                return;
+            }
+
+            messages.Add(new { role = "user", content = "Please use the execute_query tool or provide your answer." });
         }
 
-        return sb.ToString().Trim();
+        await WriteSseAsync(httpResponse, "done", new
+        {
+            answer = "The assistant could not produce an answer. Try rephrasing your question.",
+            sqlGenerated,
+            reasoning,
+            success = false
+        }, ct);
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    private void AppendAssistantToolCallMessage(List<object> messages, VllmMessage message)
+    {
+        messages.Add(new
+        {
+            role = "assistant",
+            content = message.Content,
+            tool_calls = message.ToolCalls!.Select(tc => new
+            {
+                id = tc.Id,
+                type = tc.Type,
+                function = new { name = tc.Function?.Name, arguments = tc.Function?.Arguments }
+            }).ToArray()
+        });
+    }
+
+    private async Task<string?> ExecuteToolCalls(
+        List<object> messages, List<VllmToolCall> toolCalls, DatabasePlugin dbPlugin)
+    {
+        string? lastSql = null;
+
+        foreach (var tc in toolCalls)
+        {
+            if (tc.Function?.Name != "execute_query") continue;
+
+            var sql = ExtractSqlArg(tc);
+            lastSql = sql;
+
+            _logger.LogInformation("Tool call: execute_query — SQL: {Sql}", sql);
+            var result = await dbPlugin.ExecuteQueryAsync(sql);
+            _logger.LogInformation("Query result:\n{Result}", result);
+
+            messages.Add(new { role = "tool", tool_call_id = tc.Id, content = result });
+        }
+
+        return lastSql;
+    }
+
+    private static string ExtractSqlArg(VllmToolCall tc)
+    {
+        try
+        {
+            var args = JsonSerializer.Deserialize<Dictionary<string, string>>(
+                tc.Function?.Arguments ?? "{}");
+            return args?.GetValueOrDefault("sql_query") ?? "";
+        }
+        catch
+        {
+            return tc.Function?.Arguments ?? "";
+        }
+    }
+
+    private static async Task WriteSseAsync(
+        HttpResponse response, string eventType, object data, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(data, JsonOpts);
+        await response.WriteAsync($"event: {eventType}\ndata: {json}\n\n", ct);
+        await response.Body.FlushAsync(ct);
     }
 }
 
 // ---------------------------------------------------------------------------
-// DatabasePlugin  — the two tools the AI can call
+// DatabasePlugin — executes SQL queries against PostgreSQL
 // ---------------------------------------------------------------------------
 
 public class DatabasePlugin
 {
     private readonly string _connectionString;
 
-    // Blocked keywords — belt-and-suspenders on top of the SELECT-only check
     private static readonly string[] DangerousKeywords =
         ["INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "EXEC", "EXECUTE", "GRANT", "REVOKE"];
 
@@ -339,24 +588,18 @@ public class DatabasePlugin
         _connectionString = connectionString;
     }
 
-    [KernelFunction("execute_query")]
-    [Description("Executes a PostgreSQL SELECT query and returns results as JSON. Only SELECT statements are permitted.")]
-    public async Task<string> ExecuteQueryAsync(
-        [Description("A valid PostgreSQL SELECT query. No writes or DDL allowed.")] string sqlQuery)
+    public async Task<string> ExecuteQueryAsync(string sqlQuery)
     {
         if (string.IsNullOrWhiteSpace(sqlQuery))
             return "Error: SQL query is empty.";
 
         var upper = sqlQuery.TrimStart().ToUpperInvariant();
 
-        // Must start with SELECT or a CTE (WITH)
         if (!upper.StartsWith("SELECT") && !upper.StartsWith("WITH"))
             return "Error: Only SELECT (or WITH ... SELECT) queries are allowed.";
 
-        // Block any dangerous keywords anywhere in the query
         foreach (var keyword in DangerousKeywords)
         {
-            // Simple word-boundary check to avoid false positives (e.g. "CREATED_AT")
             if (System.Text.RegularExpressions.Regex.IsMatch(upper, $@"\b{keyword}\b"))
                 return $"Error: Query contains forbidden keyword '{keyword}'.";
         }
@@ -368,7 +611,7 @@ public class DatabasePlugin
 
             await using var cmd = new NpgsqlCommand(sqlQuery, conn)
             {
-                CommandTimeout = 15 // seconds
+                CommandTimeout = 15
             };
 
             await using var reader = await cmd.ExecuteReaderAsync();
@@ -393,7 +636,6 @@ public class DatabasePlugin
             if (rows.Count == 0)
                 return "Query executed successfully but returned no rows.";
 
-            // Cap at 200 rows to avoid flooding the context window
             var subset = rows.Take(200).ToList();
             var capped = rows.Count > 200 ? $"\n[Note: results capped at 200 rows out of {rows.Count} total]" : "";
 
@@ -409,53 +651,3 @@ public class DatabasePlugin
         }
     }
 }
-
-/*
-=============================================================================
-EXAMPLE USAGE
-=============================================================================
-
-POST http://localhost:5000/api/chat
-Content-Type: application/json
-
-{
-  "question": "How many orders were placed last month and what was the total revenue?"
-}
-
---- Response ---
-{
-  "answer": "Last month there were 1,243 orders with a total revenue of $87,450.00. The average order value was $70.35.",
-  "sqlGenerated": "SELECT COUNT(*) AS order_count, SUM(total_amount) AS revenue FROM orders WHERE created_at >= date_trunc('month', now() - interval '1 month') AND created_at < date_trunc('month', now())",
-  "success": true
-}
-
---- Multi-turn (follow-up question) ---
-{
-  "question": "Break that down by product category",
-  "history": [
-    { "role": "user",      "content": "How many orders were placed last month?" },
-    { "role": "assistant", "content": "Last month there were 1,243 orders..." }
-  ]
-}
-
-=============================================================================
-HEALTH CHECK
-=============================================================================
-
-GET http://localhost:5000/api/chat/health
-→ { "status": "healthy", "model": "llama3.2", "response": "OK" }
-
-=============================================================================
-MODEL GUIDE
-=============================================================================
-
-RAM     | Best model          | Notes
---------|---------------------|----------------------------------------------
-8 GB    | llama3.2 (3B)       | Fast, good for simple queries
-16 GB   | mistral (7B)        | Better SQL accuracy on complex joins
-32 GB+  | llama3.1:8b / phi4  | Best reasoning, handles ambiguous questions
-
-Switch model: set Ollama__ModelId in appsettings.json or env var, restart app.
-
-=============================================================================
-*/
